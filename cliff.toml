@@ -1,0 +1,33 @@
+# Changelog for GitHub releases (https://git-cliff.org). Based on Conventional Commits.
+[changelog]
+body = """
+## What's changed in {{ version }}
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | striptags | trim }}
+{% for commit in commits %}
+- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}\
+{% if commit.breaking %}**BREAKING** {% endif %}\
+{{ commit.message | split(pat="\n") | first | upper_first }} ({{ commit.id | truncate(length=7, end="") }})\
+{% endfor %}
+{% endfor %}
+"""
+trim = true
+
+[git]
+conventional_commits = true
+# keep commits that do not follow the convention (listed under "Other changes")
+filter_unconventional = false
+tag_pattern = "v[0-9].*"
+sort_commits = "oldest"
+commit_parsers = [
+    # the HTML comments only fix the order of the sections
+    { message = "^feat", group = "<!-- 0 -->🚀 Features" },
+    { message = "^fix", group = "<!-- 1 -->🐛 Bug fixes" },
+    { message = "^perf", group = "<!-- 2 -->⚡ Performance" },
+    { message = "^refactor", group = "<!-- 3 -->♻️ Refactoring" },
+    { message = "^docs", group = "<!-- 4 -->📚 Documentation" },
+    { message = "^test", group = "<!-- 5 -->🧪 Tests" },
+    { message = "^(build|ci)", group = "<!-- 6 -->📦 Build and CI" },
+    { message = "^chore\\(release\\)", skip = true },
+    { message = ".*", group = "<!-- 7 -->🔧 Other changes" },
+]
