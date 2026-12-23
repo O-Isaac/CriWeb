@@ -19,6 +19,7 @@
 #include "hca/hca_reader.hpp"
 #include "usm/usm_container.hpp"
 
+#include "audio.hpp"
 #include "flac.hpp"
 #include "mp4.hpp"
 #include "video.hpp"
@@ -405,6 +406,8 @@ std::optional<uint64_t> recover_one(nb::bytes input, int channel) {
 } // namespace criweb
 
 NB_MODULE(_core, m) {
+    criweb::register_audio(m);
+
     auto error = nb::exception<criweb::Error>(m, "UsmError", PyExc_ValueError);
     nb::exception<criweb::KeyError>(m, "KeyRecoveryError", error.ptr());
 

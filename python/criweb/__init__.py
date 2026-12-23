@@ -1,7 +1,11 @@
 """CriWeb: CriWare USM -> browser-ready MP4, in memory and without ffmpeg."""
-from ._core import Converter, KeyRecoveryError, UsmError, recover_one
+from ._core import (AudioError, AudioStream, Converter, DecryptionError, IncompatibleTracksError,
+                    InvalidCpkError, KeyRecoveryError, MissingAwbError, NoTracksError,
+                    UnsupportedCodecError, UsmError, recover_one)
 
-__all__ = ["remux", "recover_key", "Converter", "UsmError", "KeyRecoveryError"]
+__all__ = ["remux", "recover_key", "Converter", "UsmError", "KeyRecoveryError",
+           "decode_audio", "AudioStream", "AudioError", "InvalidCpkError", "MissingAwbError",
+           "NoTracksError", "UnsupportedCodecError", "IncompatibleTracksError", "DecryptionError"]
 
 
 def remux(data: bytes, key: int | None = None, audio_channel: int | None = 0,
@@ -11,6 +15,17 @@ def remux(data: bytes, key: int | None = None, audio_channel: int | None = 0,
     key=None: if the USM is encrypted, the key is recovered from the audio and exposed as .key.
     """
     return Converter(data, key, audio_channel, fragment_seconds)
+
+
+def decode_audio(content: bytes, key: int = 0, chunk_size: int = 256 * 1024) -> AudioStream:
+    """Decode the AWB bank of a .cpk.bytes file into one 16-bit PCM WAV, streamed in chunks.
+
+    All tracks are concatenated in bank order. key=0 means "no key": encrypted audio raises
+    DecryptionError, as does a wrong key. No key recovery is attempted.
+    The result has content_type, length (bytes), duration (seconds), sample_rate, channels
+    and tracks. Every error is a subclass of AudioError.
+    """
+    return AudioStream(content, key, chunk_size)
 
 
 def recover_key(*datas: bytes, audio_channel: int = 0) -> int | None:

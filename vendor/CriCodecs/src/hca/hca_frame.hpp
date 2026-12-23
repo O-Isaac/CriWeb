@@ -47,6 +47,7 @@ struct HcaFrame {
     int acceptable_noise_level = 0;
     int evaluation_boundary = 0;
     uint32_t random = 1;
+    size_t consumed_bits = 0;  // CriWeb: bits read by the last decode_frame
 };
 
 namespace detail {

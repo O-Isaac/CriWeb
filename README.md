@@ -84,6 +84,32 @@ key = criweb.recover_key(usm1, usm2)   # tries files until the key is verified
 
 FastAPI endpoint example: see [`example_fastapi.py`](example_fastapi.py).
 
+## 🎵 Audio: CPK → WAV
+
+`decode_audio` takes the raw bytes of a `.cpk.bytes` audio file (a CPK holding an `.acb` and an
+`.awb` bank), decodes every track of the bank and streams **one 16-bit PCM WAV**. In memory only.
+
+```python
+audio = criweb.decode_audio(content, key=your_game_key)
+audio.content_type   # "audio/wav"
+audio.length         # total WAV size in bytes (use it as Content-Length)
+audio.duration       # seconds
+audio.sample_rate, audio.channels, audio.tracks
+for chunk in audio:  # 256 KiB blocks by default (chunk_size=...)
+    ...
+```
+
+- Tracks are concatenated in bank order (voice banks hold many short lines). Cue names, order and
+  volumes in the `.acb` are **ignored**, and loop points are not applied: each track plays once.
+- Codecs: HCA (plain or encrypted, including AWB subkeys) and unencrypted ADX.
+- `key=0` means "no key". Encrypted audio then raises `DecryptionError`; so does a wrong key.
+  No key recovery is attempted. A track of pure silence decodes the same with any key, so a wrong
+  key cannot be detected on it (the output is still correct silence).
+- All tracks must share sample rate and channel count, otherwise `IncompatibleTracksError`.
+
+All errors derive from `criweb.AudioError` (a `ValueError`): `InvalidCpkError`, `MissingAwbError`,
+`NoTracksError`, `UnsupportedCodecError`, `IncompatibleTracksError`, `DecryptionError`.
+
 ## 🔑 Key recovery
 
 A key is accepted only when the **audio** verifies it — CriWeb never guesses from the video.
@@ -106,7 +132,7 @@ If the key cannot be verified, `KeyRecoveryError` is raised. A game usually uses
 
 ## 🏗️ Vendored code
 
-`vendor/CriCodecs` is CriCodecs 1.2.0 (by Youjose) without its CLI. CriWeb adds `hca/criweb_hca.hpp` and one block at the end of `hca/hca_decoder.cpp`. The package received had no license file: confirm the license before publishing or redistributing.
+`vendor/CriCodecs` is CriCodecs 1.2.0 (by Youjose) without its CLI. CriWeb adds `hca/criweb_hca.hpp`, one block at the end of `hca/hca_decoder.cpp` and one field (`consumed_bits`) in `hca/hca_frame.hpp`. The package received had no license file: confirm the license before publishing or redistributing.
 
 ## 🧪 Tests
 

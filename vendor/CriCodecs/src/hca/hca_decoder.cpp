@@ -388,6 +388,7 @@ std::expected<void, std::string> decode_frame(HcaFrame& frame, const uint8_t* da
             imdct_transform(frame.channels[ch], subframe);
         }
     }
+    frame.consumed_bits = br.position();
 
     return {};
 }
@@ -569,7 +570,7 @@ struct StreamDecoder::State {
     uint32_t skip = 0;
 };
 
-StreamDecoder::StreamDecoder(const HcaHeader& info, uint64_t keycode)
+StreamDecoder::StreamDecoder(const HcaHeader& info, uint64_t keycode, uint16_t subkey)
     : m_state(std::make_unique<State>()) {
     m_state->frame.info = info;
     assign_channel_types(m_state->frame);
@@ -578,12 +579,30 @@ StreamDecoder::StreamDecoder(const HcaHeader& info, uint64_t keycode)
     } else {
         m_state->frame.ath_curve.fill(0);
     }
-    cipher::init_cipher(m_state->cipher_table, info.cipher.type, keycode, 0);
+    cipher::init_cipher(m_state->cipher_table, info.cipher.type, keycode, subkey);
     m_state->buffer.resize(info.codec.frame_size);
     m_state->skip = info.fmt.encoder_delay;
 }
 
 StreamDecoder::~StreamDecoder() = default;
+
+bool StreamDecoder::frame_is_clean(const uint8_t* data) {
+    std::vector<int16_t> discard;
+    if (!decode(data, discard)) {
+        return false;
+    }
+    // Encoders zero-fill the unused tail of a frame. A wrong key yields noise that
+    // either overruns the frame or leaves non-zero bytes behind the last value read.
+    const auto& s = *m_state;
+    const size_t end = s.frame.info.codec.frame_size - 2u;
+    const size_t used = (s.frame.consumed_bits + 7u) / 8u;
+    if (s.frame.consumed_bits > end * 8u) {
+        return false;
+    }
+    return std::all_of(s.buffer.begin() + static_cast<std::ptrdiff_t>(used),
+                       s.buffer.begin() + static_cast<std::ptrdiff_t>(end),
+                       [](uint8_t byte) { return byte == 0; });
+}
 
 std::expected<void, std::string> StreamDecoder::decode(const uint8_t* data, std::vector<int16_t>& out) {
     auto& s = *m_state;

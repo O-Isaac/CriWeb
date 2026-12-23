@@ -21,3 +21,21 @@ def folder_video(folder: str, asset_path: str,
     stem = cdn_name.rsplit(".", 1)[0]
     headers = {"Content-Disposition": f'inline; filename="{stem}.mp4"'}
     return StreamingResponse(video, media_type="video/mp4", headers=headers)
+
+
+FGO_KEY = 38671029004661860  # FGO JP
+
+
+@router.get("/folder/{folder}/audio/{asset_path:path}")
+def folder_audio(folder: str, asset_path: str,
+                 db: Session = Depends(get_db), fgo: FGOApi = Depends(get_api)):
+    _, path, asset_name, cdn_name, content = _download_cdn_asset(folder, asset_path, db, fgo)
+    try:
+        audio = criweb.decode_audio(content, key=FGO_KEY)
+    except criweb.AudioError as exc:
+        raise HTTPException(422, str(exc))
+
+    stem = cdn_name.split(".", 1)[0]
+    headers = {"Content-Disposition": f'inline; filename="{stem}.wav"',
+               "Content-Length": str(audio.length)}
+    return StreamingResponse(audio, media_type=audio.content_type, headers=headers)
