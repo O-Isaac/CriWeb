@@ -1,7 +1,5 @@
 # CriWeb
 
-![CriWeb banner](assets/banner.png)
-
 Turns the bytes of a **CriWare USM** video into a **fragmented MP4** that browsers can play.
 C++23 core with nanobind bindings. No ffmpeg, no temporary files and no Python runtime dependencies.
 
