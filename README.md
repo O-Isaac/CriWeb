@@ -10,9 +10,6 @@ C++23 core with nanobind bindings. No ffmpeg, no temporary files and no Python r
   <a href="https://github.com/O-Isaac/CriWeb/actions/workflows/wheels.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/O-Isaac/CriWeb/wheels.yml?label=CI&color=2ea44f" alt="CI status">
   </a>
-  <a href="https://pypi.org/project/criweb/">
-    <img src="https://img.shields.io/pypi/v/criweb?color=2ea44f" alt="PyPI">
-  </a>
   <a href="#">
     <img src="https://img.shields.io/badge/Python-3.10%2B-blue?logo=python" alt="Python">
   </a>
