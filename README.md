@@ -126,8 +126,9 @@ criweb.decode_audio(content, key=..., bitrate=96000)         # bits/s; 0 = 64k m
 - Tracks are concatenated in bank order (voice banks hold many short lines). Cue names, order and
   volumes in the `.acb` are **ignored**, and loop points are not applied: each track plays once.
 - Default M4A is much smaller than WAV/FLAC and plays in Chrome, Firefox, Safari/iOS and Edge.
-  The encoder priming samples are trimmed by an MP4 edit list, so duration and concatenation are
-  exact. The M4A is assembled in memory so `audio.length` is exact for `Content-Length`.
+  The encoder priming samples and final sample duration are recorded in an MP4 edit list, so
+  duration and concatenation are exact in players that honor it. The M4A is assembled in memory
+  so `audio.length` is exact for `Content-Length`.
 - AAC-LC supports 1–2 channels and standard sample rates (8, 11.025, 12, 16, 22.05, 24, 32, 44.1,
   48, 64, 88.2, 96 kHz), at 4–160 kbps per channel (capped at 6× the sample rate per channel).
   With `format="auto"`, other inputs fall back to WAV; forcing `format="m4a"` raises
@@ -161,9 +162,10 @@ If the key cannot be verified, `KeyRecoveryError` is raised. A game usually uses
   encoding AAC-LC; use `audio_codec="flac"` or `format="wav"` for lossless output. AAC supports
   only 1–2 channels and standard sample rates (8–96 kHz listed above); `remux` falls back to FLAC
   automatically unless `audio_codec="aac"` is forced.
-- **AAC in fragmented MP4:** encoder priming is trimmed with an edit list and the final sample is
-  marked with its real duration. Some decoders may still emit up to one extra padded frame
-  (< 24 ms) of trailing silence; M4A output trims to the exact duration.
+- **AAC trailing padding:** encoder priming and the final sample duration are recorded with an MP4
+  edit list (M4A and fragmented MP4), so players that honor it play the exact duration. Some
+  decoders, including older ffmpeg versions piped to raw PCM, may ignore the end trim and emit up
+  to one extra padded AAC frame (< 24 ms) of trailing silence.
 - **Safari / iOS:** `<video src>` requires `Range` requests, which `StreamingResponse` does not serve. Serve the whole MP4 from memory with Range support, or use MediaSource.
 - The whole input is required. Before the first byte the video is scanned once (ADX audio is fully decoded); HCA and everything else is processed fragment by fragment.
 - Not supported: MPEG-1/2, alpha channel, subtitles, AHX, 10/12-bit VP9, field-interlaced H.264 and H.264 with `pic_order_cnt_type=1`.
