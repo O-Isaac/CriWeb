@@ -91,6 +91,19 @@ jobs:
           pattern: wheel-*
           path: dist
           merge-multiple: true
+      - name: Verify wheel version matches tag
+        run: |
+          python3 - <<'PY'
+          import glob, os, tomllib
+          version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          tag = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          assert version == tag, f"pyproject version {version} does not match tag {tag}"
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 6, f"expected 6 wheels, got {len(wheels)}: {wheels}"
+          for wheel in wheels:
+              name = os.path.basename(wheel)
+              assert name.startswith(f"criweb-{version}-"), f"unexpected wheel {name}"
+          PY
       - name: Create release with the six wheels
         env:
           GH_TOKEN: ${{ github.token }}

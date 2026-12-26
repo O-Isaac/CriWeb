@@ -20,7 +20,7 @@ def folder_video(folder: str, asset_path: str,
 
     stem = cdn_name.rsplit(".", 1)[0]
     headers = {"Content-Disposition": f'inline; filename="{stem}.mp4"'}
-    return StreamingResponse(video, media_type="video/mp4", headers=headers)
+    return StreamingResponse(video, media_type=video.content_type, headers=headers)
 
 
 FGO_KEY = 38671029004661860  # FGO JP
@@ -36,6 +36,7 @@ def folder_audio(folder: str, asset_path: str,
         raise HTTPException(422, str(exc))
 
     stem = cdn_name.split(".", 1)[0]
-    headers = {"Content-Disposition": f'inline; filename="{stem}.wav"',
+    extension = "m4a" if audio.format == "m4a" else "wav"
+    headers = {"Content-Disposition": f'inline; filename="{stem}.{extension}"',
                "Content-Length": str(audio.length)}
     return StreamingResponse(audio, media_type=audio.content_type, headers=headers)

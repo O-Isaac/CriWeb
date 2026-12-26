@@ -39,7 +39,8 @@ inline S flac_entry(uint32_t rate, uint32_t channels, const S& streaminfo) {
     return box("fLaC", {body, full("dfLa", 0, 0, be(0x80000000u | streaminfo.size(), 4) + streaminfo)});
 }
 
-inline S trak(int id, uint32_t timescale, const S& entry, uint32_t w, uint32_t h, uint32_t media_start) {
+inline S trak(int id, uint32_t timescale, const S& entry, uint32_t w, uint32_t h, uint32_t media_start,
+              uint32_t edit_duration = 0) {
     const bool video = id == 1;
     const S tkhd = full("tkhd", 0, 7, zeros(8) + be(id, 4) + zeros(8) + zeros(8) + zeros(4) +
                         be(video ? 0 : 0x100, 2) + zeros(2) + matrix() + be(w << 16, 4) + be(h << 16, 4));
@@ -52,7 +53,7 @@ inline S trak(int id, uint32_t timescale, const S& entry, uint32_t w, uint32_t h
                                 full("stco", 0, 0, zeros(4))});
     // edit list: cancels the B-frame delay so audio stays in sync
     const S edts = media_start
-        ? box("edts", {full("elst", 0, 0, be(1, 4) + zeros(4) + be(media_start, 4) + be(1, 2) + zeros(2))})
+        ? box("edts", {full("elst", 0, 0, be(1, 4) + be(edit_duration, 4) + be(media_start, 4) + be(1, 2) + zeros(2))})
         : S{};
     return box("trak", {tkhd, edts, box("mdia", {mdhd, hdlr, box("minf", {mhd, dinf, stbl})})});
 }

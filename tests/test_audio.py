@@ -7,6 +7,7 @@ import array
 import io
 import math
 import struct
+import subprocess
 import wave
 from pathlib import Path
 
@@ -94,6 +95,21 @@ def read_wav(data):
         return w.getnchannels(), w.getframerate(), array.array("h", w.readframes(w.getnframes()))
 
 
+def decode_pcm(data):
+    result = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0", "-map", "0:a", "-f", "s16le", "-"],
+                            input=data, check=True, capture_output=True)
+    assert result.stderr == b""
+    return array.array("h", result.stdout)
+
+
+def probe(data, entries):
+    result = subprocess.run(["ffprobe", "-v", "error", "-show_entries", entries, "-of", "default=nw=1",
+                             "pipe:0"], input=data, check=True, capture_output=True)
+    assert result.stderr == b""
+    lines = result.stdout.decode().splitlines()
+    return dict(line.split("=", 1) for line in lines if "=" in line)
+
+
 def tone_match(samples, rate, freq):
     """Fraction of the signal amplitude found at the expected frequency (0..1)."""
     step = 2 * math.pi * freq / rate
@@ -105,34 +121,86 @@ def tone_match(samples, rate, freq):
 
 def test_single_stereo_track():
     audio = criweb.decode_audio(bank(fixture("stereo.hca")), key=KEY)
-    assert audio.content_type == "audio/wav"
+    assert audio.content_type == "audio/mp4"
+    assert audio.format == "m4a" and audio.bitrate == 128000
     data = b"".join(audio)
-    channels, rate, pcm = read_wav(data)
-    assert (channels, rate, audio.channels, audio.sample_rate) == (2, 44100, 2, 44100)
     assert audio.length == len(data)
+    pcm = decode_pcm(data)
+    assert (audio.channels, audio.sample_rate) == (2, 44100)
     assert audio.duration == pytest.approx(0.5)
     assert len(pcm) == 22050 * 2
-    assert tone_match(pcm[0::2], rate, 330) > 0.95
+    assert tone_match(pcm[0::2], 44100, 330) > 0.95
+    info = probe(data, "format=duration,format_name:stream=codec_name,profile,sample_rate,channels")
+    assert (info["codec_name"], info["profile"]) == ("aac", "LC")
+    assert (info["sample_rate"], info["channels"]) == ("44100", "2")
+    assert float(info["duration"]) == pytest.approx(0.5)
 
 
 def test_tracks_are_concatenated_in_order():
     content = bank(fixture("mono_a.hca"), fixture("mono_b.hca"), fixture("mono.adx"))
     audio = criweb.decode_audio(content, key=KEY)
-    assert audio.tracks == 3
-    channels, rate, pcm = read_wav(b"".join(audio))
-    assert (channels, rate) == (1, 44100)
+    assert audio.tracks == 3 and audio.bitrate == 64000
+    pcm = decode_pcm(b"".join(audio))
+    assert (audio.channels, audio.sample_rate) == (1, 44100)
     assert audio.duration == pytest.approx(1.3)
+    assert len(pcm) == 57330
     first, second, third = pcm[:26460], pcm[26460:44100], pcm[44100:]
-    assert tone_match(first, rate, 440) > 0.95
-    assert tone_match(second, rate, 880) > 0.95
-    assert tone_match(third, rate, 550) > 0.95
+    assert tone_match(first, 44100, 440) > 0.95
+    assert tone_match(second, 44100, 880) > 0.95
+    assert tone_match(third, 44100, 550) > 0.95
 
 
+def test_wav_legacy_format():
+    audio = criweb.decode_audio(bank(fixture("stereo.hca")), key=KEY, format="wav")
+    assert audio.content_type == "audio/wav" and audio.format == "wav"
+    assert audio.bitrate == 0 and audio.length > 44
+    data = b"".join(audio)
+    assert audio.length == len(data)
+    channels, rate, pcm = read_wav(data)
+    assert (channels, rate, audio.channels, audio.sample_rate) == (2, 44100, 2, 44100)
+    assert audio.duration == pytest.approx(0.5) and len(pcm) == 22050 * 2
+    assert tone_match(pcm[0::2], rate, 330) > 0.95
+
+
+def test_m4a_is_much_smaller_than_wav():
+    content = bank(fixture("stereo.hca"))
+    m4a = b"".join(criweb.decode_audio(content, key=KEY))
+    wav = b"".join(criweb.decode_audio(content, key=KEY, format="wav"))
+    assert len(m4a) < len(wav) // 4
+
+
+def test_bitrate_and_format_alias():
+    content = bank(fixture("stereo.hca"))
+    audio = criweb.decode_audio(content, key=KEY, format="AAC", bitrate=64000)
+    assert audio.content_type == "audio/mp4" and audio.format == "m4a"
+    assert audio.bitrate == 64000
+    data = b"".join(audio)
+    low = criweb.decode_audio(content, key=KEY, bitrate=64000)
+    assert low.bitrate == 64000
+    default = criweb.decode_audio(content, key=KEY)
+    assert default.bitrate == 128000
+    assert len(b"".join(default)) > len(b"".join(low))
+    assert len(decode_pcm(data)) == 22050 * 2
+    assert tone_match(decode_pcm(data)[0::2], 44100, 330) > 0.9
+
+
+@pytest.mark.parametrize("options", [
+    {"format": "ogg"},
+    {"bitrate": 100},
+    {"bitrate": 10_000_000},
+    {"chunk_size": 43},
+])
+def test_invalid_options(options):
+    with pytest.raises(ValueError):
+        criweb.decode_audio(bank(fixture("mono_a.hca")), key=KEY, **options)
+
+
+@pytest.mark.parametrize("format", ["m4a", "wav"])
 @pytest.mark.parametrize("size", [44, 45, 1000, 4096, 256 * 1024])
-def test_chunk_size_does_not_change_output(size):
+def test_chunk_size_does_not_change_output(format, size):
     content = bank(fixture("mono_a.hca"), fixture("mono_b.hca"))
-    expected = b"".join(criweb.decode_audio(content, key=KEY))
-    chunks = list(criweb.decode_audio(content, key=KEY, chunk_size=size))
+    expected = b"".join(criweb.decode_audio(content, key=KEY, format=format))
+    chunks = list(criweb.decode_audio(content, key=KEY, format=format, chunk_size=size))
     assert all(0 < len(c) <= size for c in chunks)
     assert b"".join(chunks) == expected
 
@@ -146,7 +214,9 @@ def test_exhausted_stream_stays_exhausted():
 
 def test_compressed_cpk_entry():
     audio = criweb.decode_audio(fixture("compressed.cpk"), key=KEY)
-    assert read_wav(b"".join(audio))[:2] == (1, 44100)
+    assert audio.content_type == "audio/mp4"
+    assert (audio.channels, audio.sample_rate) == (1, 44100)
+    assert len(decode_pcm(b"".join(audio))) > 0
 
 
 @pytest.mark.parametrize("key", [0, 1, 12345, KEY + 1, KEY - 1000])
@@ -199,8 +269,8 @@ def test_real_game_file(name):
         pytest.skip(f"put {name} in tests/fixtures/real/ to run this")
     channels, seconds, tracks = REAL[name]
     audio = criweb.decode_audio(path.read_bytes(), key=KEY)
-    data = b"".join(audio)
-    got_channels, rate, pcm = read_wav(data)
-    assert (got_channels, rate, audio.tracks) == (channels, 44100, tracks)
+    assert audio.content_type == "audio/mp4"
+    pcm = decode_pcm(b"".join(audio))
+    assert (audio.channels, audio.sample_rate, audio.tracks) == (channels, 44100, tracks)
     assert audio.duration == pytest.approx(seconds, abs=0.1)
     assert max(map(abs, pcm)) > 1000

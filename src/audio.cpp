@@ -16,6 +16,7 @@
 #include "hca/criweb_hca.hpp"
 #include "hca/hca_reader.hpp"
 
+#include "aac.hpp"
 #include "audio.hpp"
 
 namespace nb = nanobind;
@@ -82,16 +83,47 @@ std::vector<uint8_t> extract_awb(std::span<const uint8_t> data) {
 
 class AudioStream {
 public:
-    AudioStream(nb::bytes content, uint64_t key, size_t chunk_size)
-        : m_key(key), m_chunk(chunk_size) {
+    AudioStream(nb::bytes content, uint64_t key, size_t chunk_size,
+                std::string format = "auto", uint32_t bitrate = 0)
+        : m_key(key), m_chunk(chunk_size), m_format(std::move(format)), m_bitrate(bitrate) {
+        std::ranges::transform(m_format, m_format.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        if (m_format == "mp4" || m_format == "aac") m_format = "m4a";
+        if (m_format != "auto" && m_format != "m4a" && m_format != "wav")
+            throw nb::value_error("format must be 'auto', 'm4a' (or 'aac') or 'wav'");
         if (m_chunk < wav_header_size) throw nb::value_error("chunk_size must be at least 44 bytes");
         const std::span<const uint8_t> data(reinterpret_cast<const uint8_t*>(content.c_str()), content.size());
-        nb::gil_scoped_release release;
-        m_awb = extract_awb(data);  // the input is not needed after this
-        open_tracks();
+        {
+            nb::gil_scoped_release release;
+            m_awb = extract_awb(data);  // the input is not needed after this
+            open_tracks();
+        }
+        const bool aac = aac::supported(m_rate, m_channels);
+        if (m_format == "auto") m_format = aac ? "m4a" : "wav";
+        if (m_format == "m4a") {
+            if (!aac)
+                throw UnsupportedCodec("AAC output supports 1-2 channels and standard sample rates; use format='wav'");
+            const uint32_t bitrate = m_bitrate ? m_bitrate : aac::default_bitrate(m_rate, m_channels);
+            if (bitrate < 4000 * m_channels || bitrate > aac::max_bitrate(m_rate, m_channels))
+                throw nb::value_error("bitrate is out of range for the sample rate and channel count");
+            try {
+                nb::gil_scoped_release release;
+                encode_aac(bitrate);
+            } catch (const AudioError&) {
+                throw;
+            } catch (const std::exception& e) {
+                throw UnsupportedCodec(std::string("AAC encoding failed: ") + e.what());
+            }
+        }
     }
 
     nb::bytes next() {
+        if (m_encoded_mode) {
+            if (m_encoded_pos >= m_encoded.size()) throw nb::stop_iteration();
+            const size_t n = std::min(m_chunk, m_encoded.size() - m_encoded_pos);
+            nb::bytes out(m_encoded.data() + m_encoded_pos, n);
+            m_encoded_pos += n;
+            return out;
+        }
         std::string out;
         {
             nb::gil_scoped_release release;
@@ -101,11 +133,13 @@ public:
         return nb::bytes(out.data(), out.size());
     }
 
-    uint64_t length() const { return wav_header_size + m_data_size; }
+    uint64_t length() const { return m_encoded_mode ? m_encoded.size() : wav_header_size + m_data_size; }
     double duration() const { return double(m_samples) / m_rate; }
     uint32_t sample_rate() const { return m_rate; }
     uint32_t channels() const { return m_channels; }
     size_t tracks() const { return m_track_count; }
+    const std::string& format() const { return m_format; }
+    uint32_t bitrate() const { return m_encoded_mode ? m_encoded_bitrate : 0; }
 
 private:
     std::span<const uint8_t> bytes_of(const Track& t) const {
@@ -144,7 +178,7 @@ private:
         }
         if (!m_samples) throw NoTracks("The AWB bank has no decodable audio");
         m_data_size = m_samples * m_channels * 2;
-        if (m_data_size > 0xFFFFFFFFull - 36) throw UnsupportedCodec("Audio is too large for a WAV file");
+        if (m_data_size > 0xFFFFFFFFull - 36) throw UnsupportedCodec("Audio is too large for the output file");
     }
 
     Track open_track(size_t offset, size_t size, uint32_t index) {
@@ -234,6 +268,49 @@ private:
         }
     }
 
+    // Reads interleaved int16 samples from the tracks in bank order.
+    void read_values(int16_t* dst, size_t count) {
+        while (count) {
+            if (!m_left && m_current >= m_tracks.size())
+                throw UnsupportedCodec("Truncated audio");
+            refill();
+            const size_t available = std::min({m_pcm.size() - m_pcm_pos, size_t(m_left), count});
+            if (!available) throw UnsupportedCodec("Truncated audio");
+            std::copy_n(m_pcm.data() + m_pcm_pos, available, dst);
+            m_pcm_pos += available;
+            m_left -= available;
+            dst += available;
+            count -= available;
+        }
+    }
+
+    void encode_aac(uint32_t bitrate) {
+        aac::Encoder encoder(m_rate, m_channels, bitrate);
+        const uint64_t frame_count = aac::frames_for(m_samples);
+        std::vector<std::string> frames;
+        frames.reserve(size_t(frame_count));
+        std::vector<int16_t> block(size_t(1024) * m_channels);
+        uint64_t done = 0;
+        for (uint64_t i = 0; i < frame_count; ++i) {
+            const uint32_t want = done < m_samples
+                ? uint32_t(std::min<uint64_t>(1024, m_samples - done)) : 0;
+            std::fill(block.begin(), block.end(), 0);
+            if (want) {
+                read_values(block.data(), size_t(want) * m_channels);
+                done += want;
+            }
+            frames.push_back(encoder.encode(block.data()));
+        }
+        m_encoded = aac::build_m4a(m_rate, m_channels, bitrate, m_samples, frames);
+        m_encoded_bitrate = bitrate;
+        m_encoded_mode = true;
+        m_done = true;
+        m_decoder.reset();
+        std::vector<int16_t>().swap(m_pcm);
+        std::vector<uint8_t>().swap(m_awb);
+        std::vector<Track>().swap(m_tracks);
+    }
+
     std::string next_chunk() {
         if (m_done) return {};
         std::string out;
@@ -276,6 +353,11 @@ private:
     uint64_t m_key;
     uint16_t m_subkey = 0;
     size_t m_chunk;
+    std::string m_format;
+    uint32_t m_bitrate = 0, m_encoded_bitrate = 0;
+    std::string m_encoded;
+    size_t m_encoded_pos = 0;
+    bool m_encoded_mode = false;
     std::vector<uint8_t> m_awb;
     std::vector<Track> m_tracks;
     size_t m_track_count = 0, m_current = 0, m_frame = 0, m_pcm_pos = 0;
@@ -298,15 +380,20 @@ void register_audio(nb::module_& m) {
     nb::exception<Decryption>(m, "DecryptionError", base.ptr());
 
     nb::class_<AudioStream>(m, "AudioStream")
-        .def(nb::init<nb::bytes, uint64_t, size_t>(), nb::arg("content"), nb::arg("key"), nb::arg("chunk_size"))
+        .def(nb::init<nb::bytes, uint64_t, size_t, std::string, uint32_t>(), nb::arg("content"),
+             nb::arg("key"), nb::arg("chunk_size"), nb::arg("format") = "auto", nb::arg("bitrate") = 0)
         .def("__iter__", [](nb::object self) { return self; })
         .def("__next__", &AudioStream::next)
-        .def_prop_ro("content_type", [](const AudioStream&) { return "audio/wav"; })
+        .def_prop_ro("content_type", [](const AudioStream& a) {
+            return a.format() == "m4a" ? "audio/mp4" : "audio/wav";
+        })
         .def_prop_ro("length", &AudioStream::length)
         .def_prop_ro("duration", &AudioStream::duration)
         .def_prop_ro("sample_rate", &AudioStream::sample_rate)
         .def_prop_ro("channels", &AudioStream::channels)
-        .def_prop_ro("tracks", &AudioStream::tracks);
+        .def_prop_ro("tracks", &AudioStream::tracks)
+        .def_prop_ro("format", &AudioStream::format)
+        .def_prop_ro("bitrate", &AudioStream::bitrate);
 }
 
 } // namespace criweb

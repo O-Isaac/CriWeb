@@ -41,7 +41,7 @@ def make(tmp, video, audio, key, seconds=12):
     return clip, encoded, (tmp / "m.usm").read_bytes()
 
 
-def check(tmp, clip, encoded, audio, key, parts):
+def check(tmp, clip, encoded, audio, key, parts, audio_codec="auto", min_correlation=0.85):
     out = tmp / "out.mp4"
     out.write_bytes(b"".join(parts))
     assert framemd5(out) == framemd5(clip)
@@ -54,9 +54,23 @@ def check(tmp, clip, encoded, audio, key, parts):
         decoded = hca.decode(encoded, keycode=key or 0) if audio == "hca" else adx.decode(encoded)
         (tmp / "ref.wav").write_bytes(decoded)
         got, ref = pcm(out), pcm(tmp / "ref.wav")
-        assert len(got) == len(ref)
-        # another compiler may round HCA differently: at most 1 step
-        assert max(abs(a - b) for a, b in zip(got, ref)) <= 1
+        if audio_codec == "flac":
+            assert len(got) == len(ref)
+            # another compiler may round HCA differently: at most 1 step
+            assert max(abs(a - b) for a, b in zip(got, ref)) <= 1
+        else:
+            # AAC-LC trims priming via the edit list; the decoder may emit up to
+            # one extra padded frame (1024 samples) at the end.
+            channels = 2
+            assert len(got) >= len(ref)
+            assert (len(got) - len(ref)) % channels == 0
+            assert (len(got) - len(ref)) // channels < 1024
+            sample = ref[:len(ref) // channels * channels]
+            other = got[:len(sample)]
+            dot = sum(a * b for a, b in zip(sample, other))
+            energy_a = sum(a * a for a in sample)
+            energy_b = sum(b * b for b in other)
+            assert dot / (energy_a * energy_b) ** 0.5 > min_correlation
 
 
 CASES = [(v, a, k) for v in ("h264", "ivf") for a in ("hca", "adx") for k in (KEY, None)]
@@ -65,9 +79,34 @@ CASES = [(v, a, k) for v in ("h264", "ivf") for a in ("hca", "adx") for k in (KE
 @pytest.mark.parametrize("video,audio,key", CASES + [("h264", None, None)])
 def test_with_key(tmp_path, video, audio, key):
     clip, encoded, data = make(tmp_path, video, audio, key)
-    parts = list(criweb.remux(data, key=key))
+    conv = criweb.remux(data, key=key)
+    parts = list(conv)
     assert len(parts) > 10
+    if audio:
+        assert "mp4a.40.2" in conv.codecs
+        assert 'codecs="' in conv.content_type and "mp4a.40.2" in conv.content_type
     check(tmp_path, clip, encoded, audio, key, parts)
+
+
+@pytest.mark.parametrize("video,audio", [("h264", "hca"), ("ivf", "adx")])
+def test_flac_audio_codec(tmp_path, video, audio):
+    clip, encoded, data = make(tmp_path, video, audio, KEY)
+    conv = criweb.remux(data, key=KEY, audio_codec="flac")
+    parts = list(conv)
+    assert conv.codecs[-1] == "flac"
+    check(tmp_path, clip, encoded, audio, KEY, parts, audio_codec="flac")
+
+
+def test_aac_bitrate_and_invalid_options(tmp_path):
+    clip, encoded, data = make(tmp_path, "h264", "hca", KEY, seconds=2)
+    low = list(criweb.remux(data, key=KEY, audio_bitrate=64000))
+    high = list(criweb.remux(data, key=KEY, audio_bitrate=192000))
+    assert len(b"".join(low)) < len(b"".join(high))
+    check(tmp_path, clip, encoded, "hca", KEY, low, min_correlation=0.7)
+    with pytest.raises(ValueError):
+        criweb.remux(data, key=KEY, audio_codec="opus")
+    with pytest.raises(ValueError):
+        criweb.remux(data, key=KEY, audio_bitrate=1_000_000)
 
 
 @pytest.mark.parametrize("video,audio,key", CASES)

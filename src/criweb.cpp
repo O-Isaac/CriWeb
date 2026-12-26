@@ -19,6 +19,7 @@
 #include "hca/hca_reader.hpp"
 #include "usm/usm_container.hpp"
 
+#include "aac.hpp"
 #include "audio.hpp"
 #include "flac.hpp"
 #include "mp4.hpp"
@@ -159,14 +160,18 @@ std::optional<uint64_t> find_key(const Movie& movie, Bytes input) {
 
 class Converter {
 public:
-    Converter(nb::bytes input, std::optional<uint64_t> key, std::optional<int> channel, double seconds)
+    Converter(nb::bytes input, std::optional<uint64_t> key, std::optional<int> channel, double seconds,
+              std::string audio_codec = "auto", uint32_t audio_bitrate = 0)
         : m_input(std::move(input))
-        , m_movie(Bytes(reinterpret_cast<const uint8_t*>(m_input.c_str()), m_input.size()), channel.value_or(-1)) {
+        , m_movie(Bytes(reinterpret_cast<const uint8_t*>(m_input.c_str()), m_input.size()), channel.value_or(-1))
+        , m_audio_bitrate(audio_bitrate) {
+        m_audio_codec = normalized_codec(std::move(audio_codec));
         nb::gil_scoped_release release;
         m_key = key ? key : find_key(m_movie, m_movie.data);
         if (m_key && *m_key) m_crypto.init_key(*m_key);
         index_video();
         open_audio();
+        setup_audio();
         m_step = std::max<size_t>(1, size_t(std::llround(seconds * m_movie.rate / m_movie.per_frame)));
         build_header();
     }
@@ -191,6 +196,30 @@ public:
     const std::vector<std::string>& codecs() const { return m_codecs; }
 
 private:
+    static std::string normalized_codec(std::string codec) {
+        std::ranges::transform(codec, codec.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        if (codec == "auto" || codec == "flac") return codec;
+        if (codec == "aac" || codec == "aac-lc" || codec == "m4a" || codec == "mp4") return "aac";
+        throw nb::value_error("audio_codec must be 'auto', 'aac' or 'flac'");
+    }
+
+    void setup_audio() {
+        if (!m_channels) return;
+        bool use_aac = false;
+        if (m_audio_codec == "aac" || (m_audio_codec == "auto" && aac::supported(m_audio_rate, m_channels))) {
+            if (!aac::supported(m_audio_rate, m_channels))
+                throw Error("AAC audio supports 1-2 channels and standard sample rates; use audio_codec='flac'");
+            use_aac = true;
+        }
+        if (!use_aac) return;
+        if (!m_audio_bitrate) m_audio_bitrate = aac::default_bitrate(m_audio_rate, m_channels);
+        if (m_audio_bitrate < 4000 * m_channels || m_audio_bitrate > aac::max_bitrate(m_audio_rate, m_channels))
+            throw Error("audio_bitrate is out of range for the sample rate and channel count");
+        m_aac = std::make_unique<aac::Encoder>(m_audio_rate, m_channels, m_audio_bitrate);
+        m_aac_frames_total = aac::frames_for(m_total);
+        m_use_aac = true;
+    }
+
     void index_video() {
         std::vector<uint8_t> scratch;
         const auto head = m_movie.plain(m_movie.video.front(), m_crypto, false, scratch);
@@ -314,10 +343,18 @@ private:
             uint32_t(m_delay) * m_movie.per_frame)};
         if (m_channels) {
             m_duration = std::max(m_duration, double(m_total) / m_audio_rate);
-            traks.push_back(mp4::trak(2, m_audio_rate,
-                mp4::flac_entry(m_audio_rate, m_channels, flac::streaminfo(m_audio_rate, m_channels, m_total)),
-                0, 0, 0));
-            m_codecs.push_back("flac");
+            if (m_use_aac) {
+                const uint32_t edit_duration = uint32_t(std::llround(double(m_total) * 1000.0 / m_audio_rate));
+                traks.push_back(mp4::trak(2, m_audio_rate,
+                    aac::mp4a_entry(m_audio_rate, m_channels, m_audio_bitrate),
+                    0, 0, aac::encoder_delay, edit_duration));
+                m_codecs.push_back("mp4a.40.2");
+            } else {
+                traks.push_back(mp4::trak(2, m_audio_rate,
+                    mp4::flac_entry(m_audio_rate, m_channels, flac::streaminfo(m_audio_rate, m_channels, m_total)),
+                    0, 0, 0));
+                m_codecs.push_back("flac");
+            }
         }
         m_header = mp4::init_segment(traks, uint32_t(std::llround(m_duration * 1000)));
     }
@@ -343,30 +380,66 @@ private:
             }
             runs.push_back(std::move(run));
         }
-        if (m_channels && m_audio_pos < m_total) {
+        if (m_channels) {
             // emit audio up to the same instant as the video
             const uint64_t limit = m_video_pos < m_frames.size()
                 ? std::min<uint64_t>(m_total, uint64_t(m_video_pos) * m_movie.per_frame * m_audio_rate / m_movie.rate)
                 : m_total;
-            mp4::Run run{2, m_audio_pos, {}, {}};
-            size_t used = 0;
-            while (m_audio_pos < limit) {
-                const uint32_t want = uint32_t(std::min<uint64_t>(flac::block_size, m_total - m_audio_pos));
-                if (m_decoder) {
-                    // drop encoded samples before decoding more
+            if (m_use_aac) {
+                const uint64_t target = limit + aac::encoder_delay;
+                if (m_aac_frames * 1024 < target) {
+                    mp4::Run run{2, m_aac_frames * 1024, {}, {}};
+                    size_t used = 0;
+                    std::vector<int16_t> block(size_t(1024) * m_channels);
+                    while (m_aac_frames * 1024 < target) {
+                        const uint64_t input_pos = m_aac_frames * 1024;
+                        const uint32_t want = input_pos < m_total
+                            ? uint32_t(std::min<uint64_t>(1024, m_total - input_pos)) : 0;
+                        std::fill(block.begin(), block.end(), 0);
+                        if (want) {
+                            if (m_decoder) {
+                                // drop encoded samples before decoding more
+                                m_pcm.erase(m_pcm.begin(), m_pcm.begin() + std::ptrdiff_t(used));
+                                used = 0;
+                                decode_until(m_audio_pos + want);
+                            }
+                            if (m_pcm.size() - used < size_t(want) * m_channels)
+                                throw Error("Truncated audio");
+                            std::copy_n(m_pcm.data() + used, size_t(want) * m_channels, block.data());
+                            used += size_t(want) * m_channels;
+                            m_audio_pos += want;
+                        }
+                        const auto bytes = m_aac->encode(block.data());
+                        const uint32_t sample_duration = m_aac_frames + 1 == m_aac_frames_total
+                            ? aac::last_frame_duration(m_total) : 1024;
+                        run.data += bytes;
+                        run.samples.push_back({uint32_t(bytes.size()), sample_duration, true, 0});
+                        ++m_aac_frames;
+                    }
                     m_pcm.erase(m_pcm.begin(), m_pcm.begin() + std::ptrdiff_t(used));
-                    used = 0;
-                    decode_until(m_audio_pos + want);
+                    if (!run.samples.empty()) runs.push_back(std::move(run));
                 }
-                if (m_pcm.size() - used < size_t(want) * m_channels) throw Error("Truncated audio");
-                const auto bytes = flac::frame(m_pcm.data() + used, want, m_channels, m_flac_number++);
-                used += size_t(want) * m_channels;
-                run.data += bytes;
-                run.samples.push_back({uint32_t(bytes.size()), want, true, 0});
-                m_audio_pos += want;
+            } else if (m_audio_pos < m_total) {
+                mp4::Run run{2, m_audio_pos, {}, {}};
+                size_t used = 0;
+                while (m_audio_pos < limit) {
+                    const uint32_t want = uint32_t(std::min<uint64_t>(flac::block_size, m_total - m_audio_pos));
+                    if (m_decoder) {
+                        // drop encoded samples before decoding more
+                        m_pcm.erase(m_pcm.begin(), m_pcm.begin() + std::ptrdiff_t(used));
+                        used = 0;
+                        decode_until(m_audio_pos + want);
+                    }
+                    if (m_pcm.size() - used < size_t(want) * m_channels) throw Error("Truncated audio");
+                    const auto bytes = flac::frame(m_pcm.data() + used, want, m_channels, m_flac_number++);
+                    used += size_t(want) * m_channels;
+                    run.data += bytes;
+                    run.samples.push_back({uint32_t(bytes.size()), want, true, 0});
+                    m_audio_pos += want;
+                }
+                m_pcm.erase(m_pcm.begin(), m_pcm.begin() + std::ptrdiff_t(used));
+                if (!run.samples.empty()) runs.push_back(std::move(run));
             }
-            m_pcm.erase(m_pcm.begin(), m_pcm.begin() + std::ptrdiff_t(used));
-            if (!run.samples.empty()) runs.push_back(std::move(run));
         }
         return runs.empty() ? std::string{} : mp4::fragment(++m_sequence, runs);
     }
@@ -389,7 +462,11 @@ private:
     std::vector<int16_t> m_pcm;
     size_t m_next_audio = 0, m_raw_pos = 0;
     uint32_t m_hca_frames = 0, m_hca_done = 0, m_audio_rate = 0, m_channels = 0;
-    uint64_t m_total = 0, m_audio_pos = 0;
+    uint64_t m_total = 0, m_audio_pos = 0, m_aac_frames = 0, m_aac_frames_total = 0;
+    std::string m_audio_codec;
+    uint32_t m_audio_bitrate = 0;
+    bool m_use_aac = false;
+    std::unique_ptr<aac::Encoder> m_aac;
 
     std::string m_header;
     bool m_header_sent = false;
@@ -412,8 +489,9 @@ NB_MODULE(_core, m) {
     nb::exception<criweb::KeyError>(m, "KeyRecoveryError", error.ptr());
 
     nb::class_<criweb::Converter>(m, "Converter")
-        .def(nb::init<nb::bytes, std::optional<uint64_t>, std::optional<int>, double>(), nb::arg("data"),
-             nb::arg("key").none(), nb::arg("audio_channel").none(), nb::arg("fragment_seconds"))
+        .def(nb::init<nb::bytes, std::optional<uint64_t>, std::optional<int>, double, std::string, uint32_t>(),
+             nb::arg("data"), nb::arg("key").none(), nb::arg("audio_channel").none(),
+             nb::arg("fragment_seconds"), nb::arg("audio_codec") = "auto", nb::arg("audio_bitrate") = 0)
         .def("__iter__", [](nb::object self) { return self; })
         .def("__next__", &criweb::Converter::next)
         .def_prop_ro("key", &criweb::Converter::key)

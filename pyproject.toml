@@ -4,11 +4,14 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "criweb"
-version = "0.1.0"
-description = "CriWare USM to fragmented MP4, in memory, without ffmpeg"
+version = "0.3.0"
+description = "CriWare USM to fragmented MP4 and CPK audio to M4A/WAV, in memory, without ffmpeg"
 readme = "README.md"
 requires-python = ">=3.10"
 
 [tool.scikit-build]
 cmake.build-type = "Release"
-wheel.packages = ["python/criweb"]
+
+[tool.scikit-build.wheel]
+packages = ["python/criweb"]
+license-files = ["vendor/vo-aacenc/COPYING", "vendor/vo-aacenc/NOTICE"]
